@@ -1,0 +1,39 @@
+name: Build Arab Anime APKs
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'src/ar/anime3rb/**'
+      - 'src/ar/witanime/**'
+      - '.github/workflows/build_arab_anime.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          java-version: 17
+          distribution: temurin
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v3
+
+      - name: Build Anime3rb & WitAnime APKs
+        run: ./gradlew :src:ar:anime3rb:assembleDebug :src:ar:witanime:assembleDebug -x spotlessCheck -x spotlessKotlinCheck --no-daemon
+
+      - name: Upload APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: arab-anime-apks
+          path: |
+            src/ar/anime3rb/build/outputs/apk/debug/*.apk
+            src/ar/witanime/build/outputs/apk/debug/*.apk
