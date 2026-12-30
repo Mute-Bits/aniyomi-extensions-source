@@ -30,7 +30,7 @@ jobs:
       - name: Build Anime3rb & WitAnime APKs
         run: |
           chmod +x gradlew
-          ./gradlew :src:ar:anime3rb:assembleDebug :src:ar:witanime:assembleDebug -x spotlessCheck -x spotlessKotlinCheck --no-daemon
+          ./gradlew :src:ar:anime3rb:assembleDebug :src:ar:witanime:assembleDebug --no-daemon
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
