@@ -1,257 +1,268 @@
 package eu.kanade.tachiyomi.animeextension.ar.witanime
 
-import android.app.Application
-import android.util.Base64
-import androidx.preference.ListPreference
-import androidx.preference.PreferenceScreen
-import eu.kanade.tachiyomi.animeextension.ar.witanime.extractors.SharedExtractor
-import eu.kanade.tachiyomi.animeextension.ar.witanime.extractors.SoraPlayExtractor
-import eu.kanade.tachiyomi.animesource.ConfigurableAnimeSource
 import eu.kanade.tachiyomi.animesource.model.AnimeFilterList
+import eu.kanade.tachiyomi.animesource.model.AnimesPage
 import eu.kanade.tachiyomi.animesource.model.SAnime
 import eu.kanade.tachiyomi.animesource.model.SEpisode
 import eu.kanade.tachiyomi.animesource.model.Video
-import eu.kanade.tachiyomi.animesource.online.ParsedAnimeHttpSource
-import eu.kanade.tachiyomi.lib.dailymotionextractor.DailymotionExtractor
-import eu.kanade.tachiyomi.lib.doodextractor.DoodExtractor
-import eu.kanade.tachiyomi.lib.mp4uploadextractor.Mp4uploadExtractor
-import eu.kanade.tachiyomi.lib.okruextractor.OkruExtractor
-import eu.kanade.tachiyomi.lib.vidbomextractor.VidBomExtractor
+import eu.kanade.tachiyomi.animesource.online.AnimeHttpSource
 import eu.kanade.tachiyomi.network.GET
 import eu.kanade.tachiyomi.util.asJsoup
-import eu.kanade.tachiyomi.util.parallelCatchingFlatMapBlocking
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import okhttp3.FormBody
+import okhttp3.Headers
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import org.jsoup.nodes.Document
-import org.jsoup.nodes.Element
-import uy.kohesive.injekt.Injekt
-import uy.kohesive.injekt.api.get
+import uy.kohesive.injekt.injectLazy
+import java.net.URLEncoder
+import java.security.MessageDigest
 
-class WitAnime : ConfigurableAnimeSource, ParsedAnimeHttpSource() {
+class WitAnime : AnimeHttpSource() {
 
-    override val name = "WIT ANIME"
-
-    override val baseUrl = "https://witanime.cyou"
-
+    override val name = "WitAnime"
+    override val baseUrl = "https://witanime.site"
     override val lang = "ar"
-
     override val supportsLatest = true
 
-    override fun headersBuilder() = super.headersBuilder().add("Referer", baseUrl)
+    private val json: Json by injectLazy()
 
-    private val preferences by lazy {
-        Injekt.get<Application>().getSharedPreferences("source_$id", 0x0000)
+    @Serializable
+    private data class SourcesResponse(
+        val players: Map<String, List<SourceEntry>> = emptyMap(),
+        val downloads: Map<String, List<SourceEntry>> = emptyMap(),
+    )
+
+    @Serializable
+    private data class SourceEntry(
+        val token: String = "",
+        val label: String = "",
+        val version: String = "sub",
+        val lang: String = "jp",
+    )
+
+    @Serializable
+    private data class WorkuploadPuzzleResp(
+        val data: WorkuploadPuzzleData,
+    )
+
+    @Serializable
+    private data class WorkuploadPuzzleData(
+        val puzzle: String,
+        val range: Int,
+        val find: List<String>,
+    )
+
+    @Serializable
+    private data class WorkuploadServerResp(
+        val data: WorkuploadServerData,
+    )
+
+    @Serializable
+    private data class WorkuploadServerData(
+        val url: String,
+    )
+
+    override fun headersBuilder(): Headers.Builder = super.headersBuilder()
+        .set("User-Agent", DESKTOP_UA)
+        .add("Accept-Language", "ar,en-US;q=0.9,en;q=0.8")
+        .add("Sec-CH-UA", "\"Google Chrome\";v=\"131\", \"Chromium\";v=\"131\", \"Not_A Brand\";v=\"24\"")
+        .add("Sec-CH-UA-Mobile", "?0")
+        .add("Sec-CH-UA-Platform", "\"Windows\"")
+
+    override fun popularAnimeRequest(page: Int): Request =
+        GET("$baseUrl/browse?page=$page", headers)
+
+    override fun popularAnimeParse(response: Response): AnimesPage {
+        val doc = response.asJsoup()
+        val animes = doc.select("a[href*='/anime/'], a[href*='/movie/']").mapNotNull { el ->
+            val href = el.attr("abs:href")
+            val title = el.selectFirst("h3")?.text()?.trim() ?: return@mapNotNull null
+            SAnime.create().apply {
+                setUrlWithoutDomain(href)
+                this.title = title
+                thumbnail_url = el.selectFirst("img")?.attr("abs:src")
+            }
+        }.distinctBy { it.url }
+        return AnimesPage(animes, animes.size >= 20)
     }
 
-    // ============================== Popular ===============================
-    override fun popularAnimeSelector() = "div.anime-list-content div.row div.anime-card-poster div.ehover6"
+    override fun latestUpdatesRequest(page: Int): Request = GET(baseUrl, headers)
 
-    override fun popularAnimeNextPageSelector() = "ul.pagination a.next"
+    override fun latestUpdatesParse(response: Response): AnimesPage = popularAnimeParse(response)
 
-    override fun popularAnimeRequest(page: Int) = GET("$baseUrl/قائمة-الانمي/page/$page")
+    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList): Request =
+        GET("$baseUrl/search?q=${URLEncoder.encode(query, "UTF-8")}&page=$page", headers)
 
-    override fun popularAnimeFromElement(element: Element) = SAnime.create().apply {
-        element.selectFirst("a")!!.run {
-            attr("href").takeUnless { it.contains("javascript:") }
-                ?: getEncodedUrl() // Get base64-encoded URLs
-        }.also { setUrlWithoutDomain(it) }
+    override fun searchAnimeParse(response: Response): AnimesPage = popularAnimeParse(response)
 
-        element.selectFirst("img")!!.also {
-            title = it.attr("alt")
-            thumbnail_url = it.attr("abs:src")
+    override fun animeDetailsParse(response: Response): SAnime {
+        val doc = response.asJsoup()
+        return SAnime.create().apply {
+            title = doc.selectFirst("h1")?.text()?.trim().orEmpty()
+            description = doc.selectFirst("meta[name=description]")?.attr("content")
+            thumbnail_url = doc.selectFirst("meta[property='og:image']")?.attr("content")
         }
     }
 
-    // =============================== Latest ===============================
-    override fun latestUpdatesRequest(page: Int) = GET("$baseUrl/episode/page/$page/")
-
-    override fun latestUpdatesSelector() = popularAnimeSelector()
-    override fun latestUpdatesNextPageSelector() = popularAnimeNextPageSelector()
-    override fun latestUpdatesFromElement(element: Element) = popularAnimeFromElement(element)
-
-    // =============================== Search ===============================
-    override fun searchAnimeRequest(page: Int, query: String, filters: AnimeFilterList) = GET("$baseUrl/?search_param=animes&s=$query")
-
-    override fun searchAnimeFromElement(element: Element) = popularAnimeFromElement(element)
-    override fun searchAnimeNextPageSelector() = popularAnimeNextPageSelector()
-    override fun searchAnimeSelector() = popularAnimeSelector()
-
-    // =========================== Anime Details ============================
-    override fun animeDetailsParse(document: Document) = SAnime.create().apply {
-        val doc = getRealDoc(document)
-
-        thumbnail_url = doc.selectFirst("img.thumbnail")!!.attr("src")
-        title = doc.selectFirst("h1.anime-details-title")!!.text()
-        // Genres + useful info
-        genre = doc.select("ul.anime-genres > li > a, div.anime-info > a").eachText().joinToString()
-
-        description = buildString {
-            // Additional info
-            doc.select("div.anime-info").eachText().forEach {
-                append("$it\n")
+    override fun episodeListParse(response: Response): List<SEpisode> {
+        val doc = response.asJsoup()
+        val slug = response.request.url.encodedPath.trimEnd('/').substringAfterLast('/')
+        return doc.select("a[href*='/watch/$slug/']").mapNotNull { el ->
+            val href = el.attr("abs:href")
+            val numStr = href.trimEnd('/').substringAfterLast('/')
+            val num = numStr.toFloatOrNull() ?: return@mapNotNull null
+            SEpisode.create().apply {
+                setUrlWithoutDomain(href)
+                episode_number = num
+                name = "الحلقة $numStr"
             }
-            // Description
-            doc.selectFirst("p.anime-story")?.text()?.also {
-                append("\n$it")
-            }
-        }
-
-        doc.selectFirst("div.anime-info:contains(حالة الأنمي)")?.text()?.also {
-            status = when {
-                it.contains("يعرض الان", true) -> SAnime.ONGOING
-                it.contains("مكتمل", true) -> SAnime.COMPLETED
-                else -> SAnime.UNKNOWN
-            }
-        }
+        }.distinctBy { it.url }.sortedByDescending { it.episode_number }
     }
 
-    // ============================== Episodes ==============================
-    override fun episodeListParse(response: Response) =
-        getRealDoc(response.asJsoup())
-            .select(episodeListSelector())
-            .map(::episodeFromElement)
-            .reversed()
-
-    override fun episodeListSelector() = "div.ehover6 > div.episodes-card-title > h3 a"
-
-    override fun episodeFromElement(element: Element) = SEpisode.create().apply {
-        setUrlWithoutDomain(element.getEncodedUrl())
-        name = element.text()
-        episode_number = name.substringAfterLast(" ").toFloatOrNull() ?: 0F
-    }
-
-    // ============================ Video Links =============================
     override fun videoListParse(response: Response): List<Video> {
-        val document = response.asJsoup()
-        return document.select("ul#episode-servers li a")
-            .distinctBy { it.text().substringBefore(" -") } // remove duplicates by server name
-            .parallelCatchingFlatMapBlocking {
-                val url = it.attr("data-url")
-                    .takeUnless(String::isBlank)
-                    ?.let { String(Base64.decode(it, Base64.DEFAULT)) }
-                    ?: it.getEncodedUrl()
+        val epUrl = response.request.url.toString()
+        val html = response.body.string()
+        val csrf = CSRF_REGEX.find(html)?.groupValues?.get(1) ?: return emptyList()
 
-                extractVideos(url)
+        val ajaxHeaders = headersBuilder()
+            .set("Origin", baseUrl)
+            .set("Referer", epUrl)
+            .set("Accept", "application/json")
+            .set("Sec-Fetch-Dest", "empty")
+            .set("Sec-Fetch-Mode", "cors")
+            .set("Sec-Fetch-Site", "same-origin")
+            .set("X-CSRF-TOKEN", csrf)
+            .build()
+
+        val sourcesBody = client.newCall(
+            Request.Builder()
+                .url("$epUrl/sources")
+                .post(ByteArray(0).toRequestBody(null))
+                .headers(ajaxHeaders)
+                .build(),
+        ).execute().body.string()
+
+        val parsed = json.decodeFromString<SourcesResponse>(sourcesBody)
+        val noRedirectClient = client.newBuilder().followRedirects(false).build()
+        val videos = mutableListOf<Video>()
+
+        for (quality in listOf("FHD", "HD", "SD", "4K")) {
+            val entries = parsed.downloads[quality].orEmpty()
+            for (entry in entries) {
+                val label = entry.label.lowercase()
+                if (label !in SUPPORTED_HOSTERS) continue
+
+                client.newCall(
+                    Request.Builder()
+                        .url("$baseUrl/watch/download-source/${entry.token}")
+                        .post(ByteArray(0).toRequestBody(null))
+                        .headers(ajaxHeaders)
+                        .build(),
+                ).execute().close()
+
+                val gateHeaders = headersBuilder()
+                    .set("Referer", epUrl)
+                    .set("Accept", "text/html,application/xhtml+xml,*/*;q=0.8")
+                    .set("Sec-Fetch-Dest", "document")
+                    .set("Sec-Fetch-Mode", "navigate")
+                    .set("Sec-Fetch-Site", "same-origin")
+                    .build()
+
+                val gateResp = noRedirectClient.newCall(
+                    GET("$baseUrl/watch/download-gate/${entry.token}", gateHeaders),
+                ).execute()
+                val hostUrl = gateResp.header("Location")
+                gateResp.close()
+                if (hostUrl.isNullOrBlank()) continue
+
+                extractHoster(label, hostUrl, quality)?.let(videos::add)
             }
+        }
+        return videos
     }
 
-    private val soraPlayExtractor by lazy { SoraPlayExtractor(client) }
-    private val doodExtractor by lazy { DoodExtractor(client) }
-    private val sharedExtractor by lazy { SharedExtractor(client) }
-    private val dailymotionExtractor by lazy { DailymotionExtractor(client, headers) }
-    private val okruExtractor by lazy { OkruExtractor(client) }
-    private val mp4uploadExtractor by lazy { Mp4uploadExtractor(client) }
-    private val vidBomExtractor by lazy { VidBomExtractor(client) }
-
-    private fun extractVideos(url: String): List<Video> {
-        return when {
-            url.contains("yonaplay") -> extractFromMulti(url)
-            url.contains("soraplay") -> {
-                when {
-                    url.contains("/mirror") -> extractFromMulti(url)
-                    else -> soraPlayExtractor.videosFromUrl(url, headers)
-                }
+    private fun extractHoster(name: String, url: String, quality: String): Video? = runCatching {
+        when (name) {
+            "pixeldrain" -> {
+                val id = url.trimEnd('/').substringAfterLast('/')
+                val direct = "https://pixeldrain.com/api/file/$id"
+                Video(direct, "Pixeldrain - $quality", direct)
             }
-            url.contains("dood") -> {
-                doodExtractor.videoFromUrl(url, "Dood mirror")
-                    ?.let(::listOf)
+            "yourupload" -> {
+                val id = url.trimEnd('/').substringAfterLast('/')
+                val embedHeaders = Headers.Builder().add("User-Agent", DESKTOP_UA).add("Referer", "https://www.yourupload.com/").build()
+                val html = client.newCall(GET("https://www.yourupload.com/embed/$id", embedHeaders)).execute().body.string()
+                val direct = YOURUPLOAD_FILE_REGEX.find(html)?.groupValues?.get(1) ?: return null
+                Video(direct, "YourUpload - $quality", direct, embedHeaders)
             }
-            url.contains("4shared") -> {
-                sharedExtractor.videosFromUrl(url)
-                    ?.let(::listOf)
+            "mediafire" -> {
+                val html = client.newCall(GET(url, headers)).execute().body.string()
+                val direct = MEDIAFIRE_REGEX.find(html)?.groupValues?.get(1) ?: return null
+                if (direct.endsWith(".zip", ignoreCase = true)) return null
+                Video(direct, "MediaFire - $quality", direct)
             }
-            url.contains("dropbox") -> {
-                listOf(Video(url, "Dropbox mirror", url))
-            }
-
-            url.contains("dailymotion") -> {
-                dailymotionExtractor.videosFromUrl(url)
-            }
-            url.contains("ok.ru") -> {
-                okruExtractor.videosFromUrl(url)
-            }
-            url.contains("mp4upload.com") -> {
-                mp4uploadExtractor.videosFromUrl(url, headers)
-            }
-            VIDBOM_REGEX.containsMatchIn(url) -> {
-                vidBomExtractor.videosFromUrl(url)
+            "workupload" -> {
+                val direct = solveWorkupload(url) ?: return null
+                val dlHeaders = Headers.Builder().add("User-Agent", DESKTOP_UA).add("Referer", "https://workupload.com/").build()
+                Video(direct, "Workupload - $quality", direct, dlHeaders)
             }
             else -> null
-        } ?: emptyList()
-    }
-
-    private fun extractFromMulti(url: String): List<Video> {
-        val newHeaders = when {
-            url.contains("soraplay") ->
-                super.headersBuilder().set("referer", "https://yonaplay.org").build()
-            else -> headers
         }
-        val doc = client.newCall(GET(url, newHeaders)).execute()
-            .asJsoup()
-        return doc.select(".OD li").flatMap { element ->
-            val videoUrl = element.attr("onclick").substringAfter("go_to_player('")
-                .substringBefore("')")
-                .let {
-                    when {
-                        it.startsWith("https:") -> it
-                        else -> "https:$it"
-                    }
-                }
-            runCatching { extractVideos(videoUrl) }.getOrElse { emptyList() }
-        }
-    }
+    }.getOrNull()
 
-    override fun videoListSelector() = throw UnsupportedOperationException()
-    override fun videoFromElement(element: Element) = throw UnsupportedOperationException()
-    override fun videoUrlParse(document: Document) = throw UnsupportedOperationException()
-
-    override fun List<Video>.sort(): List<Video> {
-        val quality = preferences.getString(PREF_QUALITY_KEY, PREF_QUALITY_DEFAULT)!!
-        return sortedWith(
-            compareBy { it.quality.contains(quality) },
-        ).reversed()
-    }
-
-    // ============================== Settings ==============================
-    override fun setupPreferenceScreen(screen: PreferenceScreen) {
-        ListPreference(screen.context).apply {
-            key = PREF_QUALITY_KEY
-            title = PREF_QUALITY_TITLE
-            entries = PREF_QUALITY_ENTRIES
-            entryValues = PREF_QUALITY_VALUES
-            setDefaultValue(PREF_QUALITY_DEFAULT)
-            summary = "%s"
-
-            setOnPreferenceChangeListener { _, newValue ->
-                val selected = newValue as String
-                val index = findIndexOfValue(selected)
-                val entry = entryValues[index] as String
-                preferences.edit().putString(key, entry).commit()
+    private fun solveWorkupload(pageUrl: String): String? {
+        val wuClient: OkHttpClient = client
+        wuClient.newCall(GET(pageUrl, headers)).execute().close()
+        val puzzleJson = wuClient.newCall(GET("https://workupload.com/puzzle", headers)).execute().body.string()
+        val pData = json.decodeFromString<WorkuploadPuzzleResp>(puzzleJson).data
+        val findSet = pData.find.toHashSet()
+        val digest = MessageDigest.getInstance("SHA-256")
+        val found = mutableListOf<String>()
+        for (i in 0 until pData.range) {
+            val bytes = digest.digest((pData.puzzle + i).toByteArray(Charsets.UTF_8))
+            val hex = bytes.joinToString("") { "%02x".format(it) }
+            if (hex in findSet) {
+                found.add(i.toString())
+                if (found.size == findSet.size) break
             }
-        }.also(screen::addPreference)
-    }
+        }
+        val captchaBody = FormBody.Builder().add("captcha", found.joinToString(" ") + " ").build()
+        wuClient.newCall(
+            Request.Builder()
+                .url("https://workupload.com/captcha")
+                .post(captchaBody)
+                .header("User-Agent", DESKTOP_UA)
+                .header("Referer", pageUrl)
+                .header("Origin", "https://workupload.com")
+                .header("X-Requested-With", "XMLHttpRequest")
+                .build(),
+        ).execute().close()
 
-    // ============================= Utilities ==============================
-    private fun getRealDoc(document: Document): Document {
-        return document.selectFirst("div.anime-page-link a")?.let {
-            client.newCall(GET(it.attr("href"), headers)).execute().asJsoup()
-        } ?: document
+        val archiveHtml = wuClient.newCall(GET(pageUrl, headers)).execute().body.string()
+        val filePath = Regex("""href="(/file/[^"]+)"""").find(archiveHtml)?.groupValues?.get(1)
+        val fileId = filePath?.substringAfterLast('/') ?: pageUrl.substringAfterLast('/')
+        val apiJson = wuClient.newCall(
+            GET(
+                "https://workupload.com/api/file/getDownloadServer/$fileId",
+                Headers.Builder()
+                    .add("User-Agent", DESKTOP_UA)
+                    .add("Referer", "https://workupload.com/start/$fileId")
+                    .add("X-Requested-With", "XMLHttpRequest")
+                    .build(),
+            ),
+        ).execute().body.string()
+        return json.decodeFromString<WorkuploadServerResp>(apiJson).data.url
     }
-
-    private fun Element.getEncodedUrl() = attr("onclick")
-        .substringAfter("'")
-        .substringBefore("'")
-        .let { String(Base64.decode(it, Base64.DEFAULT)) }
 
     companion object {
-        // From TukTukCinema(AR)
-        private val VIDBOM_REGEX by lazy { Regex("//(?:v[aie]d[bp][aoe]?m)") }
-
-        private const val PREF_QUALITY_KEY = "preferred_quality"
-        private const val PREF_QUALITY_TITLE = "Preferred quality"
-        private const val PREF_QUALITY_DEFAULT = "1080"
-        private val PREF_QUALITY_ENTRIES = arrayOf("1080p", "720p", "480p", "380p", "360p", "240p")
-        private val PREF_QUALITY_VALUES by lazy {
-            PREF_QUALITY_ENTRIES.map { it.substringBefore("p") }.toTypedArray()
-        }
+        private const val DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        private val SUPPORTED_HOSTERS = setOf("pixeldrain", "yourupload", "workupload", "mediafire")
+        private val CSRF_REGEX = Regex("""meta name=['"]csrf-token['"] content=['"]([^'"]+)['"]""")
+        private val YOURUPLOAD_FILE_REGEX = Regex("""file\s*:\s*['"]([^'"]+)['"]""")
+        private val MEDIAFIRE_REGEX = Regex("""href="(https://download\d+\.mediafire\.com/[^"]+)"""")
     }
 }
