@@ -28,7 +28,9 @@ jobs:
         uses: gradle/actions/setup-gradle@v3
 
       - name: Build Anime3rb & WitAnime APKs
-        run: ./gradlew :src:ar:anime3rb:assembleDebug :src:ar:witanime:assembleDebug -x spotlessCheck -x spotlessKotlinCheck --no-daemon
+        run: |
+          chmod +x gradlew
+          ./gradlew :src:ar:anime3rb:assembleDebug :src:ar:witanime:assembleDebug -x spotlessCheck -x spotlessKotlinCheck --no-daemon
 
       - name: Upload APK artifacts
         uses: actions/upload-artifact@v4
